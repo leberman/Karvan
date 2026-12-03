@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/leberman/karvan/internal/engine"
@@ -48,6 +49,8 @@ type Desktop struct {
 	ActiveAccount func() string
 
 	aliases map[string]string
+	planned bool            // Plan ran: new places may be recorded
+	claimed map[string]bool // "<account>/<org>/local_<id>.json" this run knows
 }
 
 // Name implements engine.Source.
@@ -81,28 +84,67 @@ func (d *Desktop) Resolve(logical string) (string, string, bool) {
 		return "", "", false
 	}
 	own := filepath.Join(d.Dir, filepath.FromSlash(rest))
-	if _, err := os.Stat(filepath.Dir(own)); err == nil || d.AliasFile == "" {
+	if d.AliasFile == "" || isDir(filepath.Dir(own)) {
 		return own, manifest.KindDesktop, true
+	}
+	aliases := d.loadAliases()
+	for _, path := range sortedKeys(aliases) {
+		if aliases[path] == logical {
+			return path, manifest.KindDesktop, true // placed before: one logical, one file
+		}
+	}
+	if !d.planned {
+		return own, manifest.KindDesktop, true // a new place waits for Plan
 	}
 	active := d.activeAccount()
 	if active == "" {
 		return own, manifest.KindDesktop, true // WriteCheck defers it
 	}
-	parts := strings.Split(rest, "/")
-	alt := filepath.Join(d.Dir, filepath.FromSlash(active), parts[2])
-	aliases := d.loadAliases()
-	switch prev, known := aliases[alt]; {
-	case known && prev == logical:
-	case known:
-		return own, manifest.KindDesktop, true // the place is taken by another alias
+	altRest := active + "/" + rest[strings.LastIndex(rest, "/")+1:]
+	alt := filepath.Join(d.Dir, filepath.FromSlash(altRest))
+	switch {
+	case !isDir(filepath.Dir(alt)):
+		// The app has not created the folder yet: WriteCheck defers it.
+	case d.claimed[altRest]:
+		// An entry of that account names the same file: it is that entry's.
+	case aliases[alt] != "":
+		// Another logical path was placed there.
 	default:
-		if _, err := os.Stat(alt); err == nil {
-			return own, manifest.KindDesktop, true // the app's own entry: never taken over
+		if _, err := os.Lstat(alt); errors.Is(err, os.ErrNotExist) {
+			aliases[alt] = logical
+			d.saveAliases()
+			return alt, manifest.KindDesktop, true
 		}
-		aliases[alt] = logical
+		// The app's own entry: never taken over.
+	}
+	return own, manifest.KindDesktop, true
+}
+
+// Plan implements engine.Planner: an entry this run knows by its own account
+// keeps that file, so an entry of another account is never placed there, and
+// a place recorded before is given up.
+func (d *Desktop) Plan(logicals []string) {
+	d.planned = true
+	d.claimed = map[string]bool{}
+	for _, l := range logicals {
+		if _, rest, ok := d.split(l); ok {
+			d.claimed[rest] = true
+		}
+	}
+	if d.AliasFile == "" {
+		return
+	}
+	aliases := d.loadAliases()
+	changed := false
+	for path := range aliases {
+		if rel, err := filepath.Rel(d.Dir, path); err == nil && d.claimed[filepath.ToSlash(rel)] {
+			delete(aliases, path)
+			changed = true
+		}
+	}
+	if changed {
 		d.saveAliases()
 	}
-	return alt, manifest.KindDesktop, true
 }
 
 // aliasHolds reports whether an alias for logical still applies: its own
@@ -112,15 +154,28 @@ func (d *Desktop) aliasHolds(logical string) bool {
 	if !ok {
 		return false
 	}
-	_, err := os.Stat(filepath.Dir(filepath.Join(d.Dir, filepath.FromSlash(rest))))
-	return err != nil
+	return !isDir(filepath.Dir(filepath.Join(d.Dir, filepath.FromSlash(rest))))
+}
+
+func isDir(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (d *Desktop) activeAccount() string {
 	if d.ActiveAccount != nil {
 		return d.ActiveAccount()
 	}
-	return ActiveDesktopAccount(d.Dir)
+	return ActiveDesktopAccount(d.Dir, d.goos())
 }
 
 func (d *Desktop) loadAliases() map[string]string {
@@ -149,17 +204,24 @@ func (d *Desktop) saveAliases() {
 }
 
 // ActiveDesktopAccount returns "<account>/<org>" of the account the desktop
-// app last loaded its Code-tab sessions for, read from the app's main.log
-// next to dir; if the log says nothing, the only account folder there is;
-// otherwise "".
-func ActiveDesktopAccount(dir string) string {
-	if a := activeFromLog(filepath.Join(filepath.Dir(dir), "logs", "main.log"), dir); a != "" {
-		return a
+// app last loaded its Code-tab sessions for, read from the app's main.log;
+// if the log says nothing, the only account folder in dir; otherwise "".
+func ActiveDesktopAccount(dir, goos string) string {
+	data := filepath.Dir(dir)
+	logs := []string{filepath.Join(data, "logs", "main.log")}
+	if goos == "darwin" {
+		// ~/Library/Application Support/Claude -> ~/Library/Logs/Claude
+		logs = append(logs, filepath.Join(filepath.Dir(filepath.Dir(data)), "Logs", filepath.Base(data), "main.log"))
+	}
+	for _, l := range logs {
+		if a := activeFromLog(l, dir, goos); a != "" {
+			return a
+		}
 	}
 	found, _ := filepath.Glob(filepath.Join(dir, "*", "*"))
 	var dirs []string
 	for _, f := range found {
-		if fi, err := os.Stat(f); err == nil && fi.IsDir() {
+		if isDir(f) {
 			dirs = append(dirs, f)
 		}
 	}
@@ -170,24 +232,28 @@ func ActiveDesktopAccount(dir string) string {
 	return ""
 }
 
-func activeFromLog(logFile, dir string) string {
+// activeLogTail is how much of the end of main.log is read; the app logs the
+// session folder each time it starts.
+const activeLogTail = 4 << 20
+
+func activeFromLog(logFile, dir, goos string) string {
 	f, err := os.Open(logFile)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	const tail = 4 << 20
-	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
-		_, _ = f.Seek(fi.Size()-tail, 0)
+	if fi, err := f.Stat(); err == nil && fi.Size() > activeLogTail {
+		_, _ = f.Seek(fi.Size()-activeLogTail, io.SeekStart)
 	}
 	b, _ := io.ReadAll(f)
-	marker := filepath.ToSlash(dir) + "/"
+	marker := logFold(logSlashes(dir, goos), goos) + "/"
 	last := ""
 	for _, line := range strings.Split(string(b), "\n") {
 		if !strings.Contains(line, "persisted sessions from ") && !strings.Contains(line, "Session storage directory") {
 			continue
 		}
-		i := strings.Index(line, marker)
+		line = logSlashes(line, goos)
+		i := strings.Index(logFold(line, goos), marker)
 		if i < 0 {
 			continue
 		}
@@ -195,13 +261,36 @@ func activeFromLog(logFile, dir string) string {
 		if len(parts) < 2 {
 			continue
 		}
-		org := strings.FieldsFunc(parts[1], func(r rune) bool { return r == ' ' || r == '\t' || r == '\r' })
+		org := strings.FieldsFunc(parts[1], func(r rune) bool { return strings.ContainsRune(" \t\r\"',)", r) })
 		if len(org) == 0 || !validRel(parts[0]+"/"+org[0]) {
 			continue
 		}
 		last = parts[0] + "/" + org[0]
 	}
 	return last
+}
+
+// logSlashes gives a path, or a log line holding one, "/" separators on
+// Windows, where the log may also write each \ escaped as \\.
+func logSlashes(s, goos string) string {
+	if goos != "windows" {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, `\\`, `/`), `\`, `/`)
+}
+
+// logFold ignores case where the file system does. It maps ASCII only, so
+// byte offsets stay the same.
+func logFold(s, goos string) string {
+	if goos != "windows" && goos != "darwin" {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 type desktopFields struct {
