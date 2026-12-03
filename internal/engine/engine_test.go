@@ -371,3 +371,38 @@ func TestGitConcurrentSync(t *testing.T) {
 	}
 	t.Logf("attempts: work %d, home %d", reps[0].Attempts, reps[1].Attempts)
 }
+
+// planningDir records the paths Plan got and whether Resolve came first.
+type planningDir struct {
+	*sources.Dir
+	planned       []string
+	resolvedFirst bool
+}
+
+func (p *planningDir) Plan(logicals []string) { p.planned = append([]string(nil), logicals...) }
+
+func (p *planningDir) Resolve(logical string) (string, string, bool) {
+	if p.planned == nil {
+		p.resolvedFirst = true
+	}
+	return p.Dir.Resolve(logical)
+}
+
+// A Planner sees every path of the run, received ones included, before the
+// first one is placed.
+func TestPlannerSeesPathsBeforePlacing(t *testing.T) {
+	st := newStore(t)
+	work, home := newMachine(t, "work", st), newMachine(t, "home", st)
+	work.write("CLAUDE.md", "be brief\n")
+	work.sync()
+
+	pd := &planningDir{Dir: home.eng.Sources[0].(*sources.Dir)}
+	home.eng.Sources[0] = pd
+	home.sync()
+	if pd.resolvedFirst || len(pd.planned) != 1 || pd.planned[0] != "global/CLAUDE.md" {
+		t.Fatalf("Plan got %q, after Resolve: %v", pd.planned, pd.resolvedFirst)
+	}
+	if home.read("CLAUDE.md") != "be brief\n" {
+		t.Fatal("not received")
+	}
+}
