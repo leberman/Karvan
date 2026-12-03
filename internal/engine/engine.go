@@ -490,6 +490,11 @@ func (r *run) decideAll() {
 		}
 		return sorted[i] < sorted[j]
 	})
+	for _, src := range r.e.Sources {
+		if pl, ok := src.(Planner); ok {
+			pl.Plan(sorted)
+		}
+	}
 	for _, p := range sorted {
 		if err := r.decide(p); err != nil {
 			r.warn("%s: %v", p, err)

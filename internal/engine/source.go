@@ -28,6 +28,14 @@ type ScanRun struct {
 	SessionID string // the Claude Code session a SessionStart hook is for
 }
 
+// Planner is implemented by a source that must see every logical path of
+// a run before any of them is placed (the desktop source keeps an entry of
+// another account out of a file that one of its own entries names).
+type Planner interface {
+	// Plan gets the logical paths decided this run, before the first one.
+	Plan(logicals []string)
+}
+
 // ErrDefer is wrapped by WriteCheck reasons: do not write now, try next run.
 var ErrDefer = errors.New("deferred")
 
