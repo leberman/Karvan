@@ -117,6 +117,13 @@ The design is in [docs/sync-engine.md](docs/sync-engine.md).
 **Does it work with the Claude desktop app?** Yes: conversations from the Code tab and its session list
 sync. The app reads its list when it starts, so after new sessions arrive, quit it (Ctrl+Q) and reopen.
 
+**My two computers are signed in to different Claude accounts.** Sessions from the other computer go
+to the account the desktop app uses on this one (Karvan reads it from the app's log), so they still show
+in the Code tab. If you later sign in here with the other account, they belong to that account again.
+
+**I don't see the sessions in the app.** They are in the **Code** tab (the `</>` button at the top of the
+sidebar), not among the chats. Quit the app with Ctrl+Q and open it again after new sessions arrive.
+
 **My network blocks SSH (port 22).** Use GitHub's SSH on port 443:
 `ssh://git@ssh.github.com:443/<you>/karvan-data.git`. `karvan init` does this for GitHub addresses.
 

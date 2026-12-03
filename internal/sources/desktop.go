@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,8 +27,11 @@ import (
 //     with a placeholder, and back with each machine's own path;
 //   - an existing entry is changed only while the app is closed (it would
 //     write its own copy over ours); new entries are written any time;
-//   - an entry is written only where the app was used with that account
-//     (the <account>/<org> folder exists) and the conversation is present.
+//   - an entry is written where the app was used with that account (the
+//     <account>/<org> folder exists) and the conversation is present;
+//   - when that folder does not exist here (the other machine is signed in
+//     to another account), the entry goes to the account the app uses now,
+//     and is remembered so it keeps its own logical path (aliases).
 type Desktop struct {
 	Projects      []TranscriptProject
 	Dir           string // ~/.config/Claude/claude-code-sessions
@@ -36,6 +40,14 @@ type Desktop struct {
 	HistoryDays   int
 	// AppRunning reports whether the desktop app is open; nil = detect.
 	AppRunning func() (bool, error)
+	// AliasFile records entries placed in another account's folder
+	// (path -> logical); "" = no fallback placement.
+	AliasFile string
+	// ActiveAccount returns "<account>/<org>" of the app's signed-in
+	// account, "" if unknown; nil = detect from the app's log.
+	ActiveAccount func() string
+
+	aliases map[string]string
 }
 
 // Name implements engine.Source.
@@ -68,7 +80,128 @@ func (d *Desktop) Resolve(logical string) (string, string, bool) {
 	if !ok {
 		return "", "", false
 	}
-	return filepath.Join(d.Dir, filepath.FromSlash(rest)), manifest.KindDesktop, true
+	own := filepath.Join(d.Dir, filepath.FromSlash(rest))
+	if _, err := os.Stat(filepath.Dir(own)); err == nil || d.AliasFile == "" {
+		return own, manifest.KindDesktop, true
+	}
+	active := d.activeAccount()
+	if active == "" {
+		return own, manifest.KindDesktop, true // WriteCheck defers it
+	}
+	parts := strings.Split(rest, "/")
+	alt := filepath.Join(d.Dir, filepath.FromSlash(active), parts[2])
+	aliases := d.loadAliases()
+	switch prev, known := aliases[alt]; {
+	case known && prev == logical:
+	case known:
+		return own, manifest.KindDesktop, true // the place is taken by another alias
+	default:
+		if _, err := os.Stat(alt); err == nil {
+			return own, manifest.KindDesktop, true // the app's own entry: never taken over
+		}
+		aliases[alt] = logical
+		d.saveAliases()
+	}
+	return alt, manifest.KindDesktop, true
+}
+
+// aliasHolds reports whether an alias for logical still applies: its own
+// account folder is still missing on this machine.
+func (d *Desktop) aliasHolds(logical string) bool {
+	_, rest, ok := d.split(logical)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(filepath.Dir(filepath.Join(d.Dir, filepath.FromSlash(rest))))
+	return err != nil
+}
+
+func (d *Desktop) activeAccount() string {
+	if d.ActiveAccount != nil {
+		return d.ActiveAccount()
+	}
+	return ActiveDesktopAccount(d.Dir)
+}
+
+func (d *Desktop) loadAliases() map[string]string {
+	if d.aliases != nil {
+		return d.aliases
+	}
+	d.aliases = map[string]string{}
+	if d.AliasFile != "" {
+		if b, err := os.ReadFile(d.AliasFile); err == nil {
+			_ = json.Unmarshal(b, &d.aliases)
+		}
+	}
+	return d.aliases
+}
+
+func (d *Desktop) saveAliases() {
+	b, err := json.MarshalIndent(d.aliases, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(d.AliasFile), 0o700)
+	tmp := d.AliasFile + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, d.AliasFile)
+	}
+}
+
+// ActiveDesktopAccount returns "<account>/<org>" of the account the desktop
+// app last loaded its Code-tab sessions for, read from the app's main.log
+// next to dir; if the log says nothing, the only account folder there is;
+// otherwise "".
+func ActiveDesktopAccount(dir string) string {
+	if a := activeFromLog(filepath.Join(filepath.Dir(dir), "logs", "main.log"), dir); a != "" {
+		return a
+	}
+	found, _ := filepath.Glob(filepath.Join(dir, "*", "*"))
+	var dirs []string
+	for _, f := range found {
+		if fi, err := os.Stat(f); err == nil && fi.IsDir() {
+			dirs = append(dirs, f)
+		}
+	}
+	if len(dirs) == 1 {
+		rel, _ := filepath.Rel(dir, dirs[0])
+		return filepath.ToSlash(rel)
+	}
+	return ""
+}
+
+func activeFromLog(logFile, dir string) string {
+	f, err := os.Open(logFile)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const tail = 4 << 20
+	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
+		_, _ = f.Seek(fi.Size()-tail, 0)
+	}
+	b, _ := io.ReadAll(f)
+	marker := filepath.ToSlash(dir) + "/"
+	last := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.Contains(line, "persisted sessions from ") && !strings.Contains(line, "Session storage directory") {
+			continue
+		}
+		i := strings.Index(line, marker)
+		if i < 0 {
+			continue
+		}
+		parts := strings.SplitN(line[i+len(marker):], "/", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		org := strings.FieldsFunc(parts[1], func(r rune) bool { return r == ' ' || r == '\t' || r == '\r' })
+		if len(org) == 0 || !validRel(parts[0]+"/"+org[0]) {
+			continue
+		}
+		last = parts[0] + "/" + org[0]
+	}
+	return last
 }
 
 type desktopFields struct {
@@ -136,12 +269,16 @@ func (d *Desktop) Scan(_ context.Context, run engine.ScanRun) ([]engine.Local, e
 			continue // its conversation does not travel
 		}
 		rel, _ := filepath.Rel(d.Dir, f)
+		logical := "project:" + p.PID + "/desktop/" + filepath.ToSlash(rel)
+		if orig, ok := d.loadAliases()[f]; ok && d.aliasHolds(orig) {
+			logical = orig // placed here for another account: keep its own path
+		}
 		window := d.HistoryDays
 		if window == 0 {
 			window = 7
 		}
 		out = append(out, engine.Local{
-			Logical:    "project:" + p.PID + "/desktop/" + filepath.ToSlash(rel),
+			Logical:    logical,
 			Kind:       manifest.KindDesktop,
 			Path:       f,
 			OutOfScope: run.Now.Sub(ti.ModTime()).Hours() > float64(window*24),
@@ -237,7 +374,7 @@ func (d *Desktop) WriteCheck(_ engine.ScanRun, logical, path string, exists bool
 	}
 	running, err := d.appRunning()
 	if err != nil || running {
-		return fmt.Errorf("%w: the Claude desktop app is open; quit it with Ctrl+Q and open it again to see sessions from your other machines", engine.ErrDefer)
+		return fmt.Errorf("%w: the Claude desktop app is open; quit it with Ctrl+Q and open it again, then look in the Code tab, to see sessions from your other machines", engine.ErrDefer)
 	}
 	return nil
 }

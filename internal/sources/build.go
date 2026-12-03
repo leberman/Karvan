@@ -61,7 +61,8 @@ func Build(cfg *config.Config, env paths.Env) ([]engine.Source, map[string]manif
 	}
 	if cfg.Items.Desktop && len(tps) > 0 {
 		out = append(out, &Desktop{Projects: tps, Dir: env.DesktopSessionsDir(), GOOS: env.GOOS,
-			TranscriptsOn: cfg.Items.Transcripts, HistoryDays: cfg.Sync.HistoryDays})
+			TranscriptsOn: cfg.Items.Transcripts, HistoryDays: cfg.Sync.HistoryDays,
+			AliasFile: env.Join(env.StateDir(), "desktop-aliases.json")})
 	}
 	if len(wips) > 0 {
 		out = append(out, &WIP{Machine: cfg.Machine, Projects: wips, Stage: env.Join(env.StateDir(), "wip")})
