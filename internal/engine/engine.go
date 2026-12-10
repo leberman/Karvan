@@ -326,10 +326,14 @@ func (r *run) scan(ctx context.Context) error {
 	// Tracked entries that were not listed: deleted or out of scope.
 	for _, p := range r.cur.Paths() {
 		en := r.cur.Entries[p]
-		if seen[p] || en.Deleted || en.Retired {
+		if seen[p] || en.Deleted {
 			continue
 		}
 		src := r.sourceFor(p)
+		deleter, _ := src.(Deleter)
+		if en.Retired && deleter == nil {
+			continue
+		}
 		if src == nil || !scannedSources[src] {
 			if src == nil {
 				en.Retired, en.ChangedAt = true, r.now // its source was turned off
@@ -339,19 +343,35 @@ func (r *run) scan(ctx context.Context) error {
 		path, _, ok := src.Resolve(p)
 		if ok {
 			if _, exists, _ := fsutil.StatOf(path); exists {
-				en.Retired, en.ChangedAt = true, r.now
+				r.retire(en)
 				continue
 			}
 		}
-		switch en.Kind {
-		case manifest.KindText, manifest.KindBinary, manifest.KindOwned:
+		switch {
+		case deleter != nil:
+			if ok && deleter.Deleted(p, path) {
+				en.Tombstone(r.now)
+				en.Retired = false
+				r.report.Sent++
+			} else {
+				r.retire(en)
+			}
+		case en.Kind == manifest.KindText, en.Kind == manifest.KindBinary, en.Kind == manifest.KindOwned:
 			en.Tombstone(r.now)
 			r.report.Sent++
 		default:
-			en.Retired, en.ChangedAt = true, r.now
+			r.retire(en)
 		}
 	}
 	return nil
+}
+
+// retire marks an entry as no longer followed here. An entry that already is
+// keeps its time, so a run that finds nothing new publishes nothing.
+func (r *run) retire(en *manifest.Entry) {
+	if !en.Retired {
+		en.Retired, en.ChangedAt = true, r.now
+	}
 }
 
 func (r *run) warn(format string, a ...any) {
@@ -435,7 +455,11 @@ func (r *run) readOthers() error {
 				return fmt.Errorf("%w (%q): pick another machine name", ErrIdentity, r.e.Machine)
 			}
 			if m.Seq > r.state.PublishedSeq {
-				return fmt.Errorf("%w (%q)", ErrIdentity, r.e.Machine)
+				if !r.ownUnrecordedPublish(m) {
+					return fmt.Errorf("%w (%q)", ErrIdentity, r.e.Machine)
+				}
+				r.state.PublishedSeq = m.Seq
+				r.saveState(m, true)
 			}
 			if m.Seq < r.state.PublishedSeq {
 				return store.ErrRewound
@@ -458,6 +482,20 @@ func (r *run) readOthers() error {
 		}
 	}
 	return nil
+}
+
+// ownUnrecordedPublish reports whether the store's manifest of this machine is
+// the one this machine saved locally before its last commit (step 7) without
+// recording that the commit succeeded: the push reached the store, but the
+// answer was lost or the process stopped before the state was saved. Only
+// that exact manifest counts: the same machine id, the seq right after
+// publishedSeq, and the same writtenAt and content. Another machine using
+// this name publishes a manifest of its own, so it still stops with
+// ErrIdentity (13-2).
+func (r *run) ownUnrecordedPublish(m *manifest.Manifest) bool {
+	saved := r.state.Manifest
+	return saved != nil && m.MachineID == r.state.MachineID && m.Seq == r.state.PublishedSeq+1 &&
+		saved.Seq == m.Seq && saved.WrittenAt.Equal(m.WrittenAt) && sameContent(saved, m)
 }
 
 type version struct {

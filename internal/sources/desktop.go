@@ -157,6 +157,20 @@ func (d *Desktop) aliasHolds(logical string) bool {
 	return !isDir(filepath.Dir(filepath.Join(d.Dir, filepath.FromSlash(rest))))
 }
 
+// Deleted implements engine.Deleter: an entry's file disappears when its
+// session is deleted in the app, and that deletion travels like a plain
+// file's. It is not one when the entry's account folder is gone (the app's
+// data for that account was removed, not the session) or when a file of the
+// same session is in another account folder (the entry moved there, see Plan
+// and Resolve).
+func (d *Desktop) Deleted(logical, path string) bool {
+	if _, _, ok := d.split(logical); !ok || !isDir(filepath.Dir(path)) {
+		return false
+	}
+	same, err := filepath.Glob(filepath.Join(d.Dir, "*", "*", filepath.Base(path)))
+	return err == nil && len(same) == 0
+}
+
 func isDir(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()

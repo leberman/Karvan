@@ -36,6 +36,17 @@ type Planner interface {
 	Plan(logicals []string)
 }
 
+// Deleter is implemented by a source whose missing files may be deletions
+// that travel to other machines although their kind is not a plain file
+// (the desktop app's sessions). Without it, a missing transcript, desktop
+// entry or immutable file is only retired on this machine.
+type Deleter interface {
+	// Deleted reports whether the tracked file of logical, missing from
+	// path, was deleted on this machine. It is also asked for a retired
+	// entry, whose file may have been deleted after it left the scope.
+	Deleted(logical, path string) bool
+}
+
 // ErrDefer is wrapped by WriteCheck reasons: do not write now, try next run.
 var ErrDefer = errors.New("deferred")
 

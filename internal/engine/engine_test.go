@@ -13,6 +13,7 @@ import (
 	gogit "github.com/go-git/go-git/v5"
 
 	"github.com/leberman/karvan/internal/engine"
+	"github.com/leberman/karvan/internal/manifest"
 	"github.com/leberman/karvan/internal/sources"
 	"github.com/leberman/karvan/internal/store"
 )
@@ -264,6 +265,168 @@ func TestIdentityAndRewind(t *testing.T) {
 	}
 	if _, err := work.eng.Run(context.Background(), engine.Options{}); !errors.Is(err, store.ErrRewound) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// lostAnswer commits to the store and then reports a failure, like a push
+// whose answer never came back.
+type lostAnswer struct{ store.Store }
+
+func (l lostAnswer) Commit(ctx context.Context, base store.Snapshot, puts map[string][]byte, deletes []string, message string) error {
+	if err := l.Store.Commit(ctx, base, puts, deletes, message); err != nil {
+		return err
+	}
+	return errors.New("connection reset")
+}
+
+// A commit that reached the store without being recorded here is this
+// machine's own: the next run records it and goes on. A copied disk that
+// publishes under the same name is still stopped.
+func TestOwnUnrecordedPublish(t *testing.T) {
+	st := newStore(t)
+	work := newMachine(t, "work", st)
+	work.write("CLAUDE.md", "x\n")
+	work.sync()
+
+	work.write("CLAUDE.md", "y\n")
+	work.eng.Store = lostAnswer{st}
+	if _, err := work.eng.Run(context.Background(), engine.Options{}); err == nil {
+		t.Fatal("the lost answer was not reported")
+	}
+	work.eng.Store = st
+	work.sync()
+	if r := work.sync(); r.Published {
+		t.Fatalf("published again what the store already had: %+v", r)
+	}
+	home := newMachine(t, "home", st)
+	home.sync()
+	if home.read("CLAUDE.md") != "y\n" {
+		t.Fatalf("home: %q", home.read("CLAUDE.md"))
+	}
+
+	clone := newMachine(t, "work", st)
+	state, err := os.ReadFile(filepath.Join(work.eng.StateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(clone.eng.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clone.eng.StateDir, "state.json"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clone.write("CLAUDE.md", "z\n")
+	clone.sync()
+	if _, err := work.eng.Run(context.Background(), engine.Options{}); !errors.Is(err, engine.ErrIdentity) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// sessionDir is a folder of desktop entries; the paths in old are out of
+// scope, like sessions older than the history window.
+type sessionDir struct {
+	*sources.Dir
+	old map[string]bool
+}
+
+func (s *sessionDir) Scan(ctx context.Context, run engine.ScanRun) ([]engine.Local, error) {
+	locals, err := s.Dir.Scan(ctx, run)
+	for i := range locals {
+		locals[i].Kind, locals[i].OutOfScope = manifest.KindDesktop, s.old[locals[i].Logical]
+	}
+	return locals, err
+}
+
+func (s *sessionDir) Resolve(logical string) (string, string, bool) {
+	path, _, ok := s.Dir.Resolve(logical)
+	return path, manifest.KindDesktop, ok
+}
+
+// deletingSessionDir reports every missing entry as deleted here.
+type deletingSessionDir struct{ *sessionDir }
+
+func (deletingSessionDir) Deleted(string, string) bool { return true }
+
+func useSessions(m *machine, deletes bool) map[string]bool {
+	sd := &sessionDir{Dir: &sources.Dir{Label: "sessions", Prefix: "global/sessions/", Root: m.path("sessions")}, old: map[string]bool{}}
+	if deletes {
+		m.eng.Sources = append(m.eng.Sources, deletingSessionDir{sd})
+	} else {
+		m.eng.Sources = append(m.eng.Sources, sd)
+	}
+	return sd.old
+}
+
+// A source that judges its own deletions sends them like a plain file's, so
+// another machine's copy does not bring the entry back.
+func TestDeleterSendsDeletion(t *testing.T) {
+	st := newStore(t)
+	work, home := newMachine(t, "work", st), newMachine(t, "home", st)
+	useSessions(work, true)
+	useSessions(home, true)
+	work.write("sessions/a.json", "a\n")
+	work.sync()
+	home.sync()
+	if home.read("sessions/a.json") != "a\n" {
+		t.Fatal("not received")
+	}
+	if err := os.Remove(work.path("sessions/a.json")); err != nil {
+		t.Fatal(err)
+	}
+	work.sync()
+	work.sync()
+	if work.read("sessions/a.json") != "<missing>" {
+		t.Fatal("came back from home")
+	}
+	home.sync()
+	if home.read("sessions/a.json") != "<missing>" {
+		t.Fatal("deletion not received")
+	}
+}
+
+// An entry that left the scope before it was deleted is also sent as a
+// deletion: a machine that joins later with its own copy loses it instead of
+// bringing it back.
+func TestDeleterSendsDeletionOfRetiredEntry(t *testing.T) {
+	st := newStore(t)
+	work := newMachine(t, "work", st)
+	old := useSessions(work, true)
+	work.write("sessions/b.json", "b\n")
+	work.sync()
+	old["global/sessions/b.json"] = true
+	work.sync()
+	if err := os.Remove(work.path("sessions/b.json")); err != nil {
+		t.Fatal(err)
+	}
+	work.sync()
+
+	laptop := newMachine(t, "laptop", st)
+	useSessions(laptop, true)
+	laptop.write("sessions/b.json", "b\n")
+	laptop.sync()
+	work.sync()
+	if work.read("sessions/b.json") != "<missing>" || laptop.read("sessions/b.json") != "<missing>" {
+		t.Fatalf("work %q, laptop %q", work.read("sessions/b.json"), laptop.read("sessions/b.json"))
+	}
+}
+
+// Without Deleter, a missing desktop entry is only retired: other machines
+// keep their copy.
+func TestMissingEntryWithoutDeleterIsRetired(t *testing.T) {
+	st := newStore(t)
+	work, home := newMachine(t, "work", st), newMachine(t, "home", st)
+	useSessions(work, false)
+	useSessions(home, false)
+	work.write("sessions/a.json", "a\n")
+	work.sync()
+	home.sync()
+	if err := os.Remove(work.path("sessions/a.json")); err != nil {
+		t.Fatal(err)
+	}
+	work.sync()
+	home.sync()
+	if home.read("sessions/a.json") != "a\n" {
+		t.Fatalf("home lost its copy: %q", home.read("sessions/a.json"))
 	}
 }
 
