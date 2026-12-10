@@ -435,7 +435,11 @@ func (r *run) readOthers() error {
 				return fmt.Errorf("%w (%q): pick another machine name", ErrIdentity, r.e.Machine)
 			}
 			if m.Seq > r.state.PublishedSeq {
-				return fmt.Errorf("%w (%q)", ErrIdentity, r.e.Machine)
+				if !r.ownUnrecordedPublish(m) {
+					return fmt.Errorf("%w (%q)", ErrIdentity, r.e.Machine)
+				}
+				r.state.PublishedSeq = m.Seq
+				r.saveState(m, true)
 			}
 			if m.Seq < r.state.PublishedSeq {
 				return store.ErrRewound
@@ -458,6 +462,20 @@ func (r *run) readOthers() error {
 		}
 	}
 	return nil
+}
+
+// ownUnrecordedPublish reports whether the store's manifest of this machine is
+// the one this machine saved locally before its last commit (step 7) without
+// recording that the commit succeeded: the push reached the store, but the
+// answer was lost or the process stopped before the state was saved. Only
+// that exact manifest counts: the same machine id, the seq right after
+// publishedSeq, and the same writtenAt and content. Another machine using
+// this name publishes a manifest of its own, so it still stops with
+// ErrIdentity (13-2).
+func (r *run) ownUnrecordedPublish(m *manifest.Manifest) bool {
+	saved := r.state.Manifest
+	return saved != nil && m.MachineID == r.state.MachineID && m.Seq == r.state.PublishedSeq+1 &&
+		saved.Seq == m.Seq && saved.WrittenAt.Equal(m.WrittenAt) && sameContent(saved, m)
 }
 
 type version struct {

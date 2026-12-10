@@ -267,6 +267,60 @@ func TestIdentityAndRewind(t *testing.T) {
 	}
 }
 
+// lostAnswer commits to the store and then reports a failure, like a push
+// whose answer never came back.
+type lostAnswer struct{ store.Store }
+
+func (l lostAnswer) Commit(ctx context.Context, base store.Snapshot, puts map[string][]byte, deletes []string, message string) error {
+	if err := l.Store.Commit(ctx, base, puts, deletes, message); err != nil {
+		return err
+	}
+	return errors.New("connection reset")
+}
+
+// A commit that reached the store without being recorded here is this
+// machine's own: the next run records it and goes on. A copied disk that
+// publishes under the same name is still stopped.
+func TestOwnUnrecordedPublish(t *testing.T) {
+	st := newStore(t)
+	work := newMachine(t, "work", st)
+	work.write("CLAUDE.md", "x\n")
+	work.sync()
+
+	work.write("CLAUDE.md", "y\n")
+	work.eng.Store = lostAnswer{st}
+	if _, err := work.eng.Run(context.Background(), engine.Options{}); err == nil {
+		t.Fatal("the lost answer was not reported")
+	}
+	work.eng.Store = st
+	work.sync()
+	if r := work.sync(); r.Published {
+		t.Fatalf("published again what the store already had: %+v", r)
+	}
+	home := newMachine(t, "home", st)
+	home.sync()
+	if home.read("CLAUDE.md") != "y\n" {
+		t.Fatalf("home: %q", home.read("CLAUDE.md"))
+	}
+
+	clone := newMachine(t, "work", st)
+	state, err := os.ReadFile(filepath.Join(work.eng.StateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(clone.eng.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clone.eng.StateDir, "state.json"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clone.write("CLAUDE.md", "z\n")
+	clone.sync()
+	if _, err := work.eng.Run(context.Background(), engine.Options{}); !errors.Is(err, engine.ErrIdentity) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestStoreNotInitialized(t *testing.T) {
 	st := &store.Folder{Root: t.TempDir()}
 	m := newMachine(t, "work", st)
