@@ -326,10 +326,14 @@ func (r *run) scan(ctx context.Context) error {
 	// Tracked entries that were not listed: deleted or out of scope.
 	for _, p := range r.cur.Paths() {
 		en := r.cur.Entries[p]
-		if seen[p] || en.Deleted || en.Retired {
+		if seen[p] || en.Deleted {
 			continue
 		}
 		src := r.sourceFor(p)
+		deleter, _ := src.(Deleter)
+		if en.Retired && deleter == nil {
+			continue
+		}
 		if src == nil || !scannedSources[src] {
 			if src == nil {
 				en.Retired, en.ChangedAt = true, r.now // its source was turned off
@@ -339,19 +343,35 @@ func (r *run) scan(ctx context.Context) error {
 		path, _, ok := src.Resolve(p)
 		if ok {
 			if _, exists, _ := fsutil.StatOf(path); exists {
-				en.Retired, en.ChangedAt = true, r.now
+				r.retire(en)
 				continue
 			}
 		}
-		switch en.Kind {
-		case manifest.KindText, manifest.KindBinary, manifest.KindOwned:
+		switch {
+		case deleter != nil:
+			if ok && deleter.Deleted(p, path) {
+				en.Tombstone(r.now)
+				en.Retired = false
+				r.report.Sent++
+			} else {
+				r.retire(en)
+			}
+		case en.Kind == manifest.KindText, en.Kind == manifest.KindBinary, en.Kind == manifest.KindOwned:
 			en.Tombstone(r.now)
 			r.report.Sent++
 		default:
-			en.Retired, en.ChangedAt = true, r.now
+			r.retire(en)
 		}
 	}
 	return nil
+}
+
+// retire marks an entry as no longer followed here. An entry that already is
+// keeps its time, so a run that finds nothing new publishes nothing.
+func (r *run) retire(en *manifest.Entry) {
+	if !en.Retired {
+		en.Retired, en.ChangedAt = true, r.now
+	}
 }
 
 func (r *run) warn(format string, a ...any) {

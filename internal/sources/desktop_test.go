@@ -327,3 +327,27 @@ func TestActiveFromLogReadsTheTail(t *testing.T) {
 		t.Fatalf("read past the tail: %q", got)
 	}
 }
+
+func TestDesktopDeleted(t *testing.T) {
+	d, sessions := otherAccountFixture(t)
+	logical := "project:p1/desktop/acctB/orgB/local_x.json"
+	path := filepath.Join(sessions, "acctB", "orgB", "local_x.json")
+	if !d.Deleted(logical, path) {
+		t.Fatal("a deleted session was not reported")
+	}
+	// The account folder is gone: the account's data was removed, not the session.
+	if d.Deleted("project:p1/desktop/acctA/orgA/local_y.json", filepath.Join(sessions, "acctA", "orgA", "local_y.json")) {
+		t.Fatal("reported a deletion for a missing account folder")
+	}
+	// Not an entry of a configured project.
+	if d.Deleted("project:p9/desktop/acctB/orgB/local_x.json", path) {
+		t.Fatal("reported a deletion for an unknown project")
+	}
+	// The same session is in another account folder: it moved.
+	if err := os.WriteFile(filepath.Join(sessions, "acctC", "orgC", "local_x.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d.Deleted(logical, path) {
+		t.Fatal("reported a moved session as deleted")
+	}
+}
